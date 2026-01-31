@@ -74,6 +74,12 @@ def handle_auth():
 
 handle_auth()
 
+# --- ROLE HELPERS ---
+role = st.session_state.user.user_metadata.get("role") if st.session_state.user else None
+is_admin = role == "admin"
+is_agent = role == "agent"
+is_staff = is_admin or is_agent
+
 # --- HELPER: LOG SYSTEM ACTIVITY ---
 def log_activity(ticket_id, message):
     supabase.table("ticket_notes").insert({
@@ -107,10 +113,15 @@ def ticket_popup(ticket):
         new_priority = col_pri.selectbox("Priority", ["Low", "Medium", "High"], index=["Low", "Medium", "High"].index(ticket['priority']))
         
         # Assignee Dropdown
-        staff_res = supabase.table("tickets").select("assigned_to").execute()
-        staff_list = sorted(list(set([r['assigned_to'] for r in staff_res.data if r['assigned_to']] + ["Unassigned", st.session_state.user.email])))
-        current_assign = ticket['assigned_to'] if ticket['assigned_to'] in staff_list else "Unassigned"
-        new_assign = col_assign.selectbox("Assigned To", staff_list, index=staff_list.index(current_assign))
+        if is_admin:
+            staff_res = supabase.table("tickets").select("assigned_to").execute()
+            staff_list = sorted(list(set([r['assigned_to'] for r in staff_res.data if r['assigned_to']] + ["Unassigned", st.session_state.user.email])))
+            current_assign = ticket['assigned_to'] if ticket['assigned_to'] in staff_list else "Unassigned"
+            new_assign = col_assign.selectbox("Assigned To", staff_list, index=staff_list.index(current_assign))
+        else:
+            current_assign = ticket['assigned_to'] or "Unassigned"
+            col_assign.text_input("Assigned To", value=current_assign, disabled=True)
+            new_assign = ticket['assigned_to']
 
         # --- CLOSING LOGIC ---
         if new_status == "Closed" and ticket['status'] != "Closed":
@@ -218,9 +229,8 @@ def ticket_popup(ticket):
                 else: st.error("Failed.")
 
 # --- NAVIGATION ---
-is_admin = st.session_state.user and st.session_state.user.user_metadata.get("role") == "admin"
 menu = ["New Ticket", "Track Ticket"]
-if is_admin: menu.append("Staff Dashboard")
+if is_staff: menu.append("Staff Dashboard")
 choice = st.sidebar.selectbox("Menu", menu)
 
 # --- PAGES ---
@@ -229,7 +239,7 @@ if choice == "New Ticket":
     with st.form("main"):
         c1, c2 = st.columns(2)
         name, email = c1.text_input("Name"), c2.text_input("Email")
-        cat = st.selectbox("Category", ["Technical", "Billing", "General"])
+        cat = st.selectbox("Category", ["Beacon CRM", "Dashboards", "Data", "General Request", "New Feature", "Other"])
         pri = st.select_slider("Urgency", options=["Low", "Medium", "High"], value="Medium")
         msg = st.text_area("Issue")
         if st.form_submit_button("Submit"):
@@ -243,17 +253,33 @@ if choice == "New Ticket":
 
 elif choice == "Track Ticket":
     st.title("🔍 Status")
-    tid, tem = st.text_input("ID").upper(), st.text_input("Email")
-    if st.button("Check"):
-        res = supabase.table("tickets").select("*").eq("id", tid).eq("email", tem).execute()
-        if res.data:
-            t = res.data[0]
-            st.write(f"**Status:** {t['status']}")
-            if t.get('resolution_summary'): st.success(f"Resolution: {t['resolution_summary']}")
+    with st.form("track_ticket_form"):
+        tid = st.text_input("ID").upper()
+        tem = st.text_input("Email")
+        st.caption("Enter the ticket ID and the same email used to create the ticket.")
+        submitted = st.form_submit_button("Check")
+
+    if submitted:
+        if not tid or not tem:
+            st.error("Please enter both Ticket ID and Email.")
+        elif not tid.isdigit():
+            st.error("Ticket ID must be a number.")
+        else:
+            res = supabase.rpc("public_track_ticket", {"ticket_id": int(tid), "email_in": tem}).execute()
+            if res.data:
+                t = res.data[0]
+                st.write(f"**Status:** {t['status']}")
+                if t.get('resolution_summary'): st.success(f"Resolution: {t['resolution_summary']}")
+            else:
+                st.warning("No ticket found for that ID and email.")
 
 elif choice == "Staff Dashboard":
     st.title("📈 Command Center")
-    res = supabase.table("tickets").select("*").order("created_at", desc=True).execute()
+    ticket_query = supabase.table("tickets").select("*")
+    if is_agent and st.session_state.user:
+        user_email = st.session_state.user.email
+        ticket_query = ticket_query.or_(f"assigned_to.is.null,assigned_to.eq.{user_email}")
+    res = ticket_query.order("created_at", desc=True).execute()
     if res.data:
         df = pd.DataFrame(res.data)
         
